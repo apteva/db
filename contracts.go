@@ -76,6 +76,7 @@ func (b *Batch) reset() {
 	b.conditions = b.conditions[:0]
 	b.views = b.views[:0]
 	b.first = nil
+	b.prepared = nil
 }
 
 func (b *Batch) validateConditionsLocked() error {

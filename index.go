@@ -212,6 +212,13 @@ type indexCatalog struct {
 	building map[uint32]map[string]struct{} // indexes being built: keys written meanwhile
 }
 
+// anyBuilding reports whether an index build is in progress.
+func (ic *indexCatalog) anyBuilding() bool {
+	ic.mu.RLock()
+	defer ic.mu.RUnlock()
+	return len(ic.building) > 0
+}
+
 // touched returns the set of keys written while index id is being built,
 // or nil. The set itself is only touched under the writer lock.
 func (ic *indexCatalog) touched(id uint32) map[string]struct{} {
