@@ -158,6 +158,10 @@ type DB struct {
 	legacyViews   bool        // selected meta predates computed collections
 	derivedCount  int         // writer lock held
 	feed          *changeFeed // immutable after Open; nil when capture is disabled
+
+	// commits that used index maintenance prepared outside the writer lock;
+	// writer lock held
+	preparedIndexReuses uint64
 }
 
 const metaMagic = "NDBMETA1"
@@ -577,6 +581,7 @@ type batchState struct {
 	conditions []writeCondition
 	limit      int           // staged bytes; zero for internal/single-value writes
 	views      []*Collection // other collections with queued records
+	prepared   *preparedIndexOps
 }
 
 // NewBatch returns an empty batch bound to the default collection.
@@ -681,9 +686,14 @@ func (b *Batch) CommitContext(ctx context.Context) error {
 		return nil
 	}
 	db := b.db
+	b.prepareIndexOps()
+	if testBatchPrepared != nil {
+		testBatchPrepared(b)
+	}
 	db.mu.Lock()
 	if db.closed || db.failed != nil {
 		err := db.failed
+		b.prepared = nil
 		db.mu.Unlock()
 		if db.closed {
 			return ErrClosed
@@ -691,6 +701,7 @@ func (b *Batch) CommitContext(ctx context.Context) error {
 		return err
 	}
 	if err := db.stallLocked(ctx); err != nil {
+		b.prepared = nil
 		db.mu.Unlock()
 		return err
 	}
@@ -714,6 +725,28 @@ func (b *Batch) CommitContext(ctx context.Context) error {
 		db.requestCheckpoint()
 	}
 	return nil
+}
+
+// prepareIndexOps computes the batch's index maintenance under the shared
+// lock, so reads continue while it reads the documents the batch replaces.
+// commitLocked uses it only if it is still current; otherwise, and on any
+// error here, the writer computes it again. Batches that add computed values
+// are left to the writer, which adds those values first.
+func (b *Batch) prepareIndexOps() {
+	db := b.db
+	if b.internal {
+		return
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.failed != nil || !db.hasIndexes() || db.idx.anyBuilding() ||
+		db.computedCount > 0 && (b.mixed || b.first.state.computed != nil) ||
+		db.derivedCount > 0 && (b.mixed || len(b.first.state.dependents) > 0) {
+		return
+	}
+	if p, err := b.indexOpsLocked(); err == nil {
+		b.prepared = p
+	}
 }
 
 // commitLocked appends the batch to the log and applies it, adding the
@@ -784,8 +817,19 @@ func (b *Batch) commitLocked() (lsn, error) {
 			return lsn{}, err
 		}
 	}
+	prepared := b.prepared
+	b.prepared = nil
 	if !b.internal && db.hasIndexes() {
-		if err := b.addIndexOpsLocked(); err != nil {
+		var err error
+		if prepared.current(b) {
+			db.preparedIndexReuses++
+		} else {
+			prepared, err = b.indexOpsLocked()
+		}
+		if err == nil {
+			err = b.applyIndexOpsLocked(prepared)
+		}
+		if err != nil {
 			b.reset()
 			return lsn{}, err
 		}
@@ -835,12 +879,54 @@ func (b *Batch) commitLocked() (lsn, error) {
 	return l, err
 }
 
+// testBatchPrepared runs after CommitContext prepares index maintenance and
+// before it takes the writer lock. Test hook.
+var testBatchPrepared func(*Batch)
+
+// preparedIndexOps is the index maintenance of a batch, computed under the
+// shared lock so reads continue while it reads old documents. The writer
+// applies it only if nothing it depends on changed in between.
+type preparedIndexOps struct {
+	revision uint64
+	defs     []indexDef
+	size, n  int // the batch's records when prepared
+	ops      *Batch
+	pending  map[string][]byte
+	perColl  map[uint32][]indexDef
+}
+
+// current reports whether p still describes the batch's index maintenance:
+// no logical write, index definition change or index build since, and the
+// batch's records unchanged. Writer lock held.
+func (p *preparedIndexOps) current(b *Batch) bool {
+	if p == nil {
+		return false
+	}
+	db := b.db
+	defs := db.indexDefs()
+	return p.revision == db.revision && p.size == len(b.buf) && p.n == b.n &&
+		len(defs) == len(p.defs) && (len(defs) == 0 || &defs[0] == &p.defs[0]) &&
+		!db.idx.anyBuilding()
+}
+
 // addIndexOpsLocked appends the index entry changes for every user record
 // in the batch, reading each key's current document (or the batch's own
 // earlier write to the same key). Only the indexes of the record's
 // collection apply. Writer lock held.
 func (b *Batch) addIndexOpsLocked() error {
+	p, err := b.indexOpsLocked()
+	if err != nil {
+		return err
+	}
+	return b.applyIndexOpsLocked(p)
+}
+
+// indexOpsLocked computes the batch's index maintenance without changing
+// the batch or the database. Either lock mode.
+func (b *Batch) indexOpsLocked() (*preparedIndexOps, error) {
 	db := b.db
+	all := db.indexDefs()
+	p := &preparedIndexOps{revision: db.revision, defs: all, size: len(b.buf), n: b.n}
 	ib := &Batch{coll: db.def, batchState: &batchState{db: db, internal: true, lastOff: -1}}
 	if b.limit != 0 {
 		ib.limit = b.limit - len(b.buf)
@@ -863,7 +949,7 @@ func (b *Batch) addIndexOpsLocked() error {
 		}
 		defs, seenColl := perColl[cid]
 		if !seenColl {
-			for _, d := range db.indexDefs() {
+			for _, d := range all {
 				if d.Coll == cid {
 					defs = append(defs, d)
 				}
@@ -877,7 +963,7 @@ func (b *Batch) addIndexOpsLocked() error {
 		if !seen {
 			cur, ok, err := db.findLocked(view{db, nil}, key, buf)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if ok {
 				old = append([]byte(nil), cur...)
@@ -889,13 +975,21 @@ func (b *Batch) addIndexOpsLocked() error {
 			newDoc = val
 		}
 		if err := indexOps(defs, ib, uk, old, newDoc); err != nil {
-			return err
+			return nil, err
 		} // entries carry the user key
 		pending[string(key)] = newDoc
 	}
-	if err := db.validateUniqueDocumentsLocked(pending, db.indexDefs()); err != nil {
-		return err
+	if err := db.validateUniqueDocumentsLocked(pending, all); err != nil {
+		return nil, err
 	}
+	p.ops, p.pending, p.perColl = ib, pending, perColl
+	return p, nil
+}
+
+// applyIndexOpsLocked appends prepared index maintenance to the batch and
+// records its keys for index builds in progress. Writer lock held.
+func (b *Batch) applyIndexOpsLocked(p *preparedIndexOps) error {
+	db, ib := b.db, p.ops
 	if ib.n > 0 {
 		if b.limit != 0 && len(b.buf)+len(ib.buf) > b.limit {
 			return ErrTransactionTooLarge
@@ -904,12 +998,12 @@ func (b *Batch) addIndexOpsLocked() error {
 		b.lastOff = len(b.buf) - (len(ib.buf) - ib.lastOff)
 		b.n += ib.n
 	}
-	for key := range pending {
+	for key := range p.pending {
 		cid, uk, ok := splitKey([]byte(key))
 		if !ok {
 			continue
 		}
-		for _, d := range perColl[cid] {
+		for _, d := range p.perColl[cid] {
 			if t := db.idx.touched(d.ID); t != nil {
 				t[string(uk)] = struct{}{}
 			}
