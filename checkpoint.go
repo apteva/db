@@ -666,7 +666,7 @@ func (db *DB) compact(ctx context.Context) error {
 	defer db.wal.compactionPin.Store(0)
 	tmp := filepath.Join(db.dir, "compact.tmp")
 	os.RemoveAll(tmp)
-	ndb, err := db.copySnapshot(ctx, s, tmp, db.opts, true)
+	ndb, err := db.copySnapshot(ctx, s, tmp, db.opts, true, nil)
 	s.Close()
 	if err != nil {
 		os.RemoveAll(tmp)
@@ -870,7 +870,7 @@ func (db *DB) warmCompactedPages(pg *pager, limit uint32) error {
 
 // copySnapshot writes the contents of s into a new database at dir and
 // returns it open, without its background goroutines.
-func (db *DB) copySnapshot(ctx context.Context, s *Snapshot, dir string, opts Options, preserveFeed bool) (*DB, error) {
+func (db *DB) copySnapshot(ctx context.Context, s *Snapshot, dir string, opts Options, preserveFeed bool, pace *copyPacer) (*DB, error) {
 	opts.MemtableBytes = -1
 	opts.Sync = false
 	opts.ChangeFeed = nil
@@ -898,6 +898,9 @@ func (db *DB) copySnapshot(ctx context.Context, s *Snapshot, dir string, opts Op
 			if cerr = ctx.Err(); cerr != nil {
 				return false
 			}
+		}
+		if cerr = pace.add(ctx, len(k)+len(v)); cerr != nil {
+			return false
 		}
 		if !preserveFeed && string(k) == string(changeConfigKey) {
 			var err error
@@ -977,9 +980,15 @@ func (db *DB) closeQuiet() {
 
 // Backup writes a compact copy of the database into dir, which must not
 // exist or must be empty. It works from a snapshot, so writers continue.
+// The copy is durable when Backup returns. BackupWithOptions adds a
+// read-rate limit and progress reports.
 //
 // ctx cancels the copy, which is then removed.
 func (db *DB) Backup(ctx context.Context, dir string) error {
+	return db.backup(ctx, dir, nil)
+}
+
+func (db *DB) backup(ctx context.Context, dir string, pace *copyPacer) error {
 	ctx = orBackground(ctx)
 	absoluteDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -994,11 +1003,18 @@ func (db *DB) Backup(ctx context.Context, dir string) error {
 		return err
 	}
 	defer s.Close()
-	ndb, err := db.copySnapshot(ctx, s, dir, Options{}, false)
+	ndb, err := db.copySnapshot(ctx, s, dir, Options{}, false, pace)
 	if err != nil {
 		os.RemoveAll(dir)
 		return err
 	}
+	pace.done()
 	ndb.closeQuiet()
+	// Checkpoints sync the data file; new files and directories also need
+	// their entries synced before the copy can be relied on.
+	if err = syncTree(dir); err != nil {
+		os.RemoveAll(dir)
+		return err
+	}
 	return nil
 }
