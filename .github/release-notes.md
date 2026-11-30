@@ -1,14 +1,15 @@
-AptevaDB alpha.23 fixes two read-path stalls seen on multi-GB databases.
+AptevaDB alpha.24 stops batch commits from blocking reads while they
+maintain indexes.
 
-Background memory trimming no longer holds the database's exclusive lock
-while it measures residency. It took that lock for a full mincore pass
-over every mapped chunk once a second, stalling readers for 100-200 ms on
-7 GB files. The scan now runs under a brief read snapshot, tracks idle
-chunks between sweeps, and locks only to remap chunks that stayed cold.
-
-A one-branch $or is now planned as its branch. Scope builders emit
-{$or:[{centre:{$in:[...]}}]} for a single scope; the planner used to drop
-it, so aggregates and counts lost their index prefix and scanned the whole
-leading range. Real disjunctions are unchanged.
+A batch commit used to compute its index maintenance under the database's
+exclusive lock: for every record it read the document being replaced and
+checked unique indexes. Every read takes that lock shared, so on databases
+larger than memory each commit stalled all reads for its disk reads.
+Commit now computes that work first under the shared lock and applies it
+under the exclusive lock only if nothing it depends on changed in between:
+no other write, no index definition change, no index build and the batch
+unchanged. Otherwise the writer recomputes it as before, so results and
+error order are unchanged. Batches that add computed values or feed
+computed collections are unchanged.
 
 File format remains 10.
