@@ -5,6 +5,29 @@ versions follow semantic versioning. Before 1.0, a minor version may change
 the API or the on-disk format; both are listed here when it happens, with
 the migration.
 
+## [0.2.0-alpha.25] - 2026-11-30
+
+- Report the right library version. alpha.23 and alpha.24 still reported
+  0.2.0-alpha.22, so their release builds stopped at the version check and
+  published no release. This release carries both changes below.
+- File format remains 10.
+
+## [0.2.0-alpha.24] - 2026-11-30
+
+- Batch commits compute index maintenance (reading replaced documents,
+  unique checks) under the shared lock and apply it under the exclusive
+  lock only if no write, index definition change or index build happened
+  in between; otherwise they recompute it as before. Reads no longer wait
+  for those disk reads.
+- File format remains 10.
+
+## [0.2.0-alpha.23] - 2026-11-16
+
+- Background memory trimming measures residency under a read snapshot and
+  locks only to remap chunks that stayed cold.
+- A one-branch `$or` is planned as its branch, so it keeps its index prefix.
+- File format remains 10.
+
 ## [0.2.0-alpha.22] - 2026-11-10
 
 - Expose the current read revision and the revision captured by a snapshot.
