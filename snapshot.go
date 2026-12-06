@@ -229,6 +229,9 @@ func (db *DB) quarantineUntil(ids []uint32, after uint64) {
 	if len(ids) == 0 {
 		return
 	}
+	for _, id := range ids {
+		db.pager.retire(id)
+	}
 	db.quar = append(db.quar, quarantine{epoch: db.epoch, afterCheckpoint: after, ids: append([]uint32(nil), ids...)})
 }
 

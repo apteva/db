@@ -10,6 +10,8 @@ the migration.
 - Scan checkpoint relocation candidates and trim the page cache in bounded
   batches. Readers can acquire snapshots between batches, even when the page
   table is large and sparsely cached.
+- Skip retired page IDs and unwritten slots during relocation. Snapshot-owned
+  pages stay unavailable for reuse until their normal checkpoint barrier.
 - File format remains 10.
 
 ## [0.2.0-alpha.26] - 2026-11-30

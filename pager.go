@@ -58,6 +58,7 @@ type pager struct {
 	pages          []atomic.Pointer[node] // indexed by physical id; grown only under the writer lock
 	copiedPages    []uint32               // old file versions replaced by private writable copies
 	discarded      []uint64               // recycled ranges already reclaimed; writer lock held
+	retired        []uint64               // IDs awaiting reuse after leaving the live tree
 	verified       []atomic.Uint64        // bit per page id: checksum checked since open, or written by us
 	hwm            uint32                 // first never-used page id
 	free           []uint32               // ids safe to reuse now
@@ -164,6 +165,9 @@ func (pg *pager) growTo(n uint32) {
 		nd := make([]uint64, size/64+1)
 		copy(nd, pg.discarded)
 		pg.discarded = nd
+		nr := make([]uint64, size/64+1)
+		copy(nr, pg.retired)
+		pg.retired = nr
 	}
 }
 
@@ -315,22 +319,34 @@ func (pg *pager) evictBatch(keep *node, target, budget int) (scanned, evicted in
 	return scanned, evicted
 }
 
+// retire marks an ID that the live tree has left behind, including pages
+// whose reuse must wait for a checkpoint or for an older snapshot.
+func (pg *pager) retire(id uint32) {
+	pg.retired[id/64] |= uint64(1) << (id % 64)
+}
+
+func (pg *pager) isRetired(id uint32) bool {
+	return pg.retired[id/64]&(uint64(1)<<(id%64)) != 0
+}
+
 // allocID hands out a page id that is not part of the durable tree, lowest
 // free id first so that freed space gathers at the end of the file.
 func (pg *pager) allocID() uint32 {
+	var id uint32
 	if k := len(pg.free); k > 0 {
-		id := pg.free[k-1]
+		id = pg.free[k-1]
 		pg.free = pg.free[:k-1]
-		pg.discarded[id/64] &^= uint64(1) << (id % 64)
-		return id
+	} else {
+		id = pg.hwm
+		pg.hwm++
+		pg.growTo(pg.hwm)
+		if err := pg.ensureMapped(pg.hwm); err != nil {
+			panic("aptevadb: cannot grow file mapping: " + err.Error())
+		}
 	}
-	id := pg.hwm
-	pg.hwm++
-	pg.growTo(pg.hwm)
-	pg.discarded[id/64] &^= uint64(1) << (id % 64)
-	if err := pg.ensureMapped(pg.hwm); err != nil {
-		panic("aptevadb: cannot grow file mapping: " + err.Error())
-	}
+	mask := uint64(1) << (id % 64)
+	pg.discarded[id/64] &^= mask
+	pg.retired[id/64] &^= mask
 	return id
 }
 
@@ -389,6 +405,7 @@ func (pg *pager) markDirty(n *node) {
 func (pg *pager) writeNode(n *node) (uint32, error) {
 	if n.onDisk {
 		pg.pages[n.id].Store(nil)
+		pg.retire(n.id)
 		pg.pending = append(pg.pending, n.id)
 		n.id = pg.allocID()
 		pg.pages[n.id].Store(n)
@@ -424,6 +441,7 @@ func (pg *pager) freePage(n *node) {
 		n.dirty = false
 	}
 	if n.onDisk {
+		pg.retire(n.id)
 		pg.pending = append(pg.pending, n.id)
 	} else {
 		pg.free = append(pg.free, n.id)

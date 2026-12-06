@@ -194,13 +194,15 @@ func (db *DB) relocateTailLocked(moveBudget, scanBudget int) (moved int, done bo
 			free++
 			continue
 		}
+		if pg.isRetired(before) {
+			continue
+		}
 		n := pg.pages[before].Load()
 		if n == nil {
 			p := pg.mappedPage(before)
 			if p.typ() != pageLeaf && p.typ() != pageInternal {
-				if err := pg.verifyMapped(before, p); err != nil {
-					return moved, false, err
-				}
+				// This may be an overflow or freelist page, or an unwritten
+				// slot left behind by a snapshot before a previous restart.
 				continue
 			}
 			// These descriptors will be pinned for the relocation checkpoint.
@@ -432,6 +434,7 @@ func (db *DB) captureNode(cs *captureSet, n *node) uint32 {
 			db.preserveForSnapshots(n)
 		}
 		pg.pages[n.id].Store(nil)
+		pg.retire(n.id)
 		cs.toRelease = append(cs.toRelease, n.id)
 		n.id = pg.allocID()
 		pg.pages[n.id].Store(n)
@@ -498,6 +501,7 @@ func (db *DB) captureFreelist(cs *captureSet) (uint32, error) {
 		} else if len(db.snaps) > 0 {
 			db.quarantineIDs([]uint32{id})
 		} else {
+			pg.retire(id)
 			pg.pending = append(pg.pending, id)
 		}
 	}
