@@ -49,19 +49,21 @@ func (n *node) pageType() byte {
 // With a page limit, clean pages are evicted by a CLOCK sweep. Dirty pages
 // are never evicted, and a checkpoint runs when they crowd the limit.
 type pager struct {
-	memory      *memoryTracker
-	trackMapped bool
-	hot         []atomic.Uint64
-	cold        []atomic.Uint64
-	f           fileLike
-	maps        [][]byte               // stable read-only file segments
-	pages       []atomic.Pointer[node] // indexed by physical id; grown only under the writer lock
-	copiedPages []uint32               // old file versions replaced by private writable copies
-	discarded   []uint64               // recycled ranges already reclaimed; writer lock held
-	verified    []atomic.Uint64        // bit per page id: checksum checked since open, or written by us
-	hwm         uint32                 // first never-used page id
-	free        []uint32               // ids safe to reuse now
-	pending     []uint32               // ids freed by the in-progress checkpoint
+	memory         *memoryTracker
+	trackMapped    bool
+	hot            []atomic.Uint64
+	cold           []atomic.Uint64
+	f              fileLike
+	maps           [][]byte               // stable read-only file segments
+	pages          []atomic.Pointer[node] // indexed by physical id; grown only under the writer lock
+	copiedPages    []uint32               // old file versions replaced by private writable copies
+	discarded      []uint64               // recycled ranges already reclaimed; writer lock held
+	retired        []uint64               // IDs awaiting reuse after leaving the live tree
+	verified       []atomic.Uint64        // bit per page id: checksum checked since open, or written by us
+	hwm            uint32                 // first never-used page id
+	free           []uint32               // ids safe to reuse now
+	relocateBefore uint32                 // exclusive upper bound for the next tail scan
+	pending        []uint32               // ids freed by the in-progress checkpoint
 
 	loadMu sync.Mutex // serialises table inserts and eviction on the read path
 
@@ -163,6 +165,9 @@ func (pg *pager) growTo(n uint32) {
 		nd := make([]uint64, size/64+1)
 		copy(nd, pg.discarded)
 		pg.discarded = nd
+		nr := make([]uint64, size/64+1)
+		copy(nr, pg.retired)
+		pg.retired = nr
 	}
 }
 
@@ -232,41 +237,65 @@ func (pg *pager) load(id uint32) (*node, error) {
 	if n := pg.pages[id].Load(); n != nil {
 		return n, nil
 	}
+	n, err := pg.loadMapped(id, pg.mappedPage(id))
+	if err == nil {
+		pg.evictLocked(n)
+	}
+	return n, err
+}
+
+// loadMapped installs a descriptor for an absent page. It does not sweep the
+// cache. The caller holds loadMu or the database writer lock.
+func (pg *pager) loadMapped(id uint32, p page) (*node, error) {
 	if pg.hot != nil {
 		pg.noteMappedRead(id)
 	}
-	p := pg.mappedPage(id)
+	if err := pg.verifyMapped(id, p); err != nil {
+		return nil, err
+	}
 	n := pg.newNode(p.typ())
 	n.data, n.id, n.onDisk, n.mapped, n.kind = p, id, true, true, p.typ()
-	if pg.verify && !pg.isVerified(id) {
-		if pageCrc(n.data) != n.data.crc() {
-			releaseNode(n)
-			return nil, fmt.Errorf("%w: page %d", ErrCorrupt, id)
-		}
-		pg.markVerified(id)
-	}
 	n.ref.Store(true)
 	pg.loads++
 	pg.pages[id].Store(n)
 	pg.resident.Add(1)
-	pg.evictLocked(n)
 	return n, nil
+}
+
+func (pg *pager) verifyMapped(id uint32, p page) error {
+	if pg.verify && !pg.isVerified(id) {
+		if pageCrc(p) != p.crc() {
+			return fmt.Errorf("%w: page %d", ErrCorrupt, id)
+		}
+		pg.markVerified(id)
+	}
+	return nil
+}
+
+// evictionTarget returns the number of descriptors to drop, including the
+// slack used to avoid sweeping again on the very next load.
+func (pg *pager) evictionTarget() int {
+	if pg.limit == 0 {
+		return 0
+	}
+	if over := int(pg.resident.Load()) - pg.limit; over > 0 {
+		return over + pg.limit/16
+	}
+	return 0
 }
 
 // evictLocked drops clean, unreferenced pages until under the limit, never
 // touching keep (the page whose arrival triggered the sweep). loadMu held.
 func (pg *pager) evictLocked(keep *node) {
-	if pg.limit == 0 {
-		return
-	}
-	over := int(pg.resident.Load()) - pg.limit
-	if over <= 0 {
-		return
-	}
-	target := over + pg.limit/16
-	evicted := 0
+	pg.evictBatch(keep, pg.evictionTarget(), 2*int(pg.hwm))
+}
+
+// evictBatch advances CLOCK through at most budget slots. The caller holds
+// loadMu or the database writer lock.
+func (pg *pager) evictBatch(keep *node, target, budget int) (scanned, evicted int) {
 	hwm := int(pg.hwm)
-	for scanned := 0; evicted < target && scanned < 2*hwm; scanned++ {
+	for evicted < target && scanned < budget && hwm > 0 {
+		scanned++
 		pg.hand++
 		if pg.hand >= hwm {
 			pg.hand = 0
@@ -287,24 +316,37 @@ func (pg *pager) evictLocked(keep *node) {
 		pg.evictions++
 		evicted++
 	}
+	return scanned, evicted
+}
+
+// retire marks an ID that the live tree has left behind, including pages
+// whose reuse must wait for a checkpoint or for an older snapshot.
+func (pg *pager) retire(id uint32) {
+	pg.retired[id/64] |= uint64(1) << (id % 64)
+}
+
+func (pg *pager) isRetired(id uint32) bool {
+	return pg.retired[id/64]&(uint64(1)<<(id%64)) != 0
 }
 
 // allocID hands out a page id that is not part of the durable tree, lowest
 // free id first so that freed space gathers at the end of the file.
 func (pg *pager) allocID() uint32 {
+	var id uint32
 	if k := len(pg.free); k > 0 {
-		id := pg.free[k-1]
+		id = pg.free[k-1]
 		pg.free = pg.free[:k-1]
-		pg.discarded[id/64] &^= uint64(1) << (id % 64)
-		return id
+	} else {
+		id = pg.hwm
+		pg.hwm++
+		pg.growTo(pg.hwm)
+		if err := pg.ensureMapped(pg.hwm); err != nil {
+			panic("aptevadb: cannot grow file mapping: " + err.Error())
+		}
 	}
-	id := pg.hwm
-	pg.hwm++
-	pg.growTo(pg.hwm)
-	pg.discarded[id/64] &^= uint64(1) << (id % 64)
-	if err := pg.ensureMapped(pg.hwm); err != nil {
-		panic("aptevadb: cannot grow file mapping: " + err.Error())
-	}
+	mask := uint64(1) << (id % 64)
+	pg.discarded[id/64] &^= mask
+	pg.retired[id/64] &^= mask
 	return id
 }
 
@@ -363,6 +405,7 @@ func (pg *pager) markDirty(n *node) {
 func (pg *pager) writeNode(n *node) (uint32, error) {
 	if n.onDisk {
 		pg.pages[n.id].Store(nil)
+		pg.retire(n.id)
 		pg.pending = append(pg.pending, n.id)
 		n.id = pg.allocID()
 		pg.pages[n.id].Store(n)
@@ -398,6 +441,7 @@ func (pg *pager) freePage(n *node) {
 		n.dirty = false
 	}
 	if n.onDisk {
+		pg.retire(n.id)
 		pg.pending = append(pg.pending, n.id)
 	} else {
 		pg.free = append(pg.free, n.id)

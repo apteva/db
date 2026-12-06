@@ -5,6 +5,15 @@ versions follow semantic versioning. Before 1.0, a minor version may change
 the API or the on-disk format; both are listed here when it happens, with
 the migration.
 
+## [0.2.0-alpha.27] - 2026-12-06
+
+- Scan checkpoint relocation candidates and trim the page cache in bounded
+  batches. Readers can acquire snapshots between batches, even when the page
+  table is large and sparsely cached.
+- Skip retired page IDs and unwritten slots during relocation. Snapshot-owned
+  pages stay unavailable for reuse until their normal checkpoint barrier.
+- File format remains 10.
+
 ## [0.2.0-alpha.26] - 2026-11-30
 
 - `BackupWithOptions` adds a read-rate limit (`MaxBytesPerSecond`) and

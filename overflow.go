@@ -138,6 +138,7 @@ func (db *DB) writeFreelist() (uint32, error) {
 		} else if len(db.snaps) > 0 {
 			db.quarantineIDs([]uint32{id})
 		} else {
+			pg.retire(id)
 			pg.pending = append(pg.pending, id)
 		}
 	}

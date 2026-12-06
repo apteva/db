@@ -79,7 +79,7 @@ var (
 )
 
 // Version is the library version.
-const Version = "0.2.0-alpha.26"
+const Version = "0.2.0-alpha.27"
 
 // FormatVersion is the on-disk format this build writes. Open also reads
 // formats 3 through 9 and upgrades them before returning; see FORMAT.md for the policy.
@@ -1055,48 +1055,6 @@ func (db *DB) findLocked(v view, key, dst []byte) ([]byte, bool, error) {
 	}
 	out, err := v.leafValue(p, i, dst)
 	return out, err == nil, err
-}
-
-// relocateTailLocked marks live pages above the compact high-water mark
-// dirty so the next write pass moves them into low free ids. Bounded per
-// call so dirty pages stay within the cache budget.
-func (db *DB) relocateTailLocked() (int, error) {
-	pg := db.pager
-	target := pg.hwm - uint32(len(pg.free)) // every live page fits below this
-	if pg.hwm-target < 64 {
-		return 0, nil
-	}
-	budget := 4096
-	if pg.limit > 0 {
-		budget = pg.limit / 2
-	}
-	// pg.free is sorted descending; walk it alongside the ids from the top
-	fi := 0
-	moved := 0
-	for id := pg.hwm - 1; id >= target && moved < budget; id-- {
-		for fi < len(pg.free) && pg.free[fi] > id {
-			fi++
-		}
-		if fi < len(pg.free) && pg.free[fi] == id {
-			continue // free slot, nothing to move
-		}
-		n, err := pg.get(id)
-		if err != nil {
-			return moved, err
-		}
-		if t := n.data.typ(); t != pageLeaf && t != pageInternal {
-			continue // overflow chains are pointed at from cells; freelist pages are rewritten anyway
-		}
-		// the content does not change: mark it for rewriting at a new id
-		// without copying; a later modification still copies first
-		if len(db.snaps) > 0 {
-			db.preserveForSnapshots(n)
-		}
-		db.pager.markDirty(n)
-		moved++
-	}
-	db.relocations += uint64(moved)
-	return moved, nil
 }
 
 func (db *DB) writeMeta(m meta) error {

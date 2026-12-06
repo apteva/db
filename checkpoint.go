@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -129,11 +130,7 @@ func (db *DB) checkpointWork(full bool) error {
 		err = db.flushPass(full)
 	}
 	if err == nil && full {
-		db.mu.Lock()
-		t := time.Now()
-		moved, rerr := db.relocateTailLocked()
-		db.noteHold("relocate", t)
-		db.mu.Unlock()
+		moved, rerr := db.relocateTail()
 		err = rerr
 		if err == nil && moved > 0 {
 			err = db.flushPass(true)
@@ -148,6 +145,110 @@ func (db *DB) checkpointWork(full bool) error {
 		db.mu.Unlock()
 	}
 	return err
+}
+
+const (
+	relocationSlotsPerBatch         = 64
+	relocationSlotsPerCheckpoint    = 4096
+	checkpointEvictionSlotsPerBatch = 4096
+)
+
+func (db *DB) relocateTail() (int, error) {
+	moved := 0
+	for range relocationSlotsPerCheckpoint / relocationSlotsPerBatch {
+		db.mu.Lock()
+		moveBudget := relocationSlotsPerCheckpoint
+		if db.pager.limit > 0 {
+			moveBudget = min(moveBudget, db.pager.limit/2)
+		}
+		start := time.Now()
+		n, done, err := db.relocateTailLocked(moveBudget-moved, relocationSlotsPerBatch)
+		db.noteHold("relocate", start)
+		db.mu.Unlock()
+		moved += n
+		if done || err != nil || moved == moveBudget {
+			return moved, err
+		}
+	}
+	return moved, nil
+}
+
+// relocateTailLocked marks live tree pages to move into lower free ids. The
+// cursor also advances past free slots and overflow pages. The next batch
+// rechecks the freelist and high-water mark under the writer lock.
+func (db *DB) relocateTailLocked(moveBudget, scanBudget int) (moved int, done bool, err error) {
+	pg := db.pager
+	target := pg.hwm - uint32(len(pg.free))
+	if len(pg.free) < 64 {
+		pg.relocateBefore = 0
+		return 0, true, nil
+	}
+	before := pg.hwm
+	if pg.relocateBefore > target {
+		before = min(before, pg.relocateBefore)
+	}
+	free := sort.Search(len(pg.free), func(i int) bool { return pg.free[i] < before })
+	for scanned := 0; before > target && moved < moveBudget && scanned < scanBudget; scanned++ {
+		before--
+		if free < len(pg.free) && pg.free[free] == before {
+			free++
+			continue
+		}
+		if pg.isRetired(before) {
+			continue
+		}
+		n := pg.pages[before].Load()
+		if n == nil {
+			p := pg.mappedPage(before)
+			if p.typ() != pageLeaf && p.typ() != pageInternal {
+				// This may be an overflow or freelist page, or an unwritten
+				// slot left behind by a snapshot before a previous restart.
+				continue
+			}
+			// These descriptors will be pinned for the relocation checkpoint.
+			// Let its commit trim the cache after they become evictable.
+			n, err = pg.loadMapped(before, p)
+			if err != nil {
+				return moved, false, err
+			}
+		} else if n.pageType() != pageLeaf && n.pageType() != pageInternal {
+			continue
+		}
+		db.preserveForSnapshots(n)
+		pg.markDirty(n)
+		moved++
+	}
+	db.relocations += uint64(moved)
+	done = before == target
+	if done {
+		before = 0
+	}
+	pg.relocateBefore = before
+	return moved, done, nil
+}
+
+// trimCheckpointCache retries eviction once checkpoint pages are clean. It
+// keeps the normal two-pass CLOCK sweep, releasing the writer lock between
+// batches, even when most of the high-water range is empty.
+func (db *DB) trimCheckpointCache() {
+	db.mu.Lock()
+	pg := db.pager
+	target := pg.evictionTarget()
+	floor := int(pg.resident.Load()) - target
+	remaining := 2 * int(pg.hwm)
+	for target > 0 && remaining > 0 {
+		start := time.Now()
+		scanned, _ := pg.evictBatch(nil, target, min(remaining, checkpointEvictionSlotsPerBatch))
+		db.noteHold("checkpoint-evict", start)
+		remaining -= scanned
+		db.mu.Unlock()
+		db.mu.Lock()
+		target = int(pg.resident.Load()) - floor
+		remaining = min(remaining, 2*int(pg.hwm))
+	}
+	pg.releaseUnusedNodes()
+	pg.releaseUnusedBuffers()
+	db.mu.Unlock()
 }
 
 // applyImmutable folds db.imm into the tree, a chunk at a time, flushing
@@ -263,6 +364,7 @@ func (db *DB) flushPass(full bool) error {
 	if dropGen > 0 {
 		db.wal.dropBefore(dropGen)
 	}
+	db.trimCheckpointCache()
 	return nil
 }
 
@@ -332,6 +434,7 @@ func (db *DB) captureNode(cs *captureSet, n *node) uint32 {
 			db.preserveForSnapshots(n)
 		}
 		pg.pages[n.id].Store(nil)
+		pg.retire(n.id)
 		cs.toRelease = append(cs.toRelease, n.id)
 		n.id = pg.allocID()
 		pg.pages[n.id].Store(n)
@@ -398,6 +501,7 @@ func (db *DB) captureFreelist(cs *captureSet) (uint32, error) {
 		} else if len(db.snaps) > 0 {
 			db.quarantineIDs([]uint32{id})
 		} else {
+			pg.retire(id)
 			pg.pending = append(pg.pending, id)
 		}
 	}
@@ -484,14 +588,6 @@ func (db *DB) commitCaptureLocked(cs *captureSet) (truncateTo int64, dropGen uin
 	// lock; snapshots are the only remaining possible aliases of old
 	// private buffers. File mappings retain stable addresses.
 	db.releaseCaptureBuffers(cs)
-	// Dirty and in-flight pages could not be evicted during apply/I/O.
-	// Recheck now: verified reads no longer create descriptors that would
-	// otherwise trigger a later sweep.
-	pg.loadMu.Lock()
-	pg.evictLocked(nil)
-	pg.loadMu.Unlock()
-	pg.releaseUnusedNodes()
-	pg.releaseUnusedBuffers()
 	db.cond.Broadcast()
 	return truncateTo, dropGen, nil
 }
